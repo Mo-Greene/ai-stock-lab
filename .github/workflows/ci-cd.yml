@@ -27,16 +27,19 @@ jobs:
             echo "ERROR: Sensitive file is tracked in git!"
             exit 1
           fi
-          if git grep -nE '(AIza[0-9A-Za-z_-]{35}|BEGIN (OPENSSH|RSA|EC) PRIVATE KEY|sk-[A-Za-z0-9]{20,})' -- ':!.github/workflows/ci-cd.yml'; then
+          if git grep -nE '(AIza[0-9A-Za-z_-]{35}|BEGIN (OPENSSH|RSA|EC) PRIVATE KEY|sk-[A-Za-z0-9]{20,}|discord\.com/api/webhooks/|[0-9]{8,10}:AA[0-9A-Za-z_-]{30,})' -- ':!.github/workflows/ci-cd.yml'; then
             echo "ERROR: Potential secret key detected in repository!"
             exit 1
           fi
 
-      - name: Python syntax check
+      - name: Python syntax & unit tests (pytest)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m py_compile app/*.py
+      - run: |
+          python -m py_compile app/*.py tests/*.py
+          pip install --quiet -r requirements.txt pytest
+          pytest -v
 
       - name: Docker image build check
         run: docker build -t stocklab-ci:test .

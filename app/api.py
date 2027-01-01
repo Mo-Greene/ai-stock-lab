@@ -14,6 +14,11 @@ from ai_analyzer import (
     get_active_gemini_config,
     test_gemini_connection,
 )
+from alerts import (
+    check_and_dispatch_alerts,
+    get_alert_config,
+    send_webhook_message,
+)
 from config import DATA_RETENTION_DAYS
 from data_fetcher import (
     add_technical_indicators,
@@ -22,6 +27,7 @@ from data_fetcher import (
     fetch_news,
     fetch_ohlcv,
     fetch_ohlcv_with_indicators,
+    fetch_stock_events,
     fetch_usd_krw_rate,
     get_market_session_status,
     normalize_ticker,
@@ -33,6 +39,7 @@ from db import (
     get_all_stock_notes,
     get_db_stats,
     get_latest_ai_report,
+    get_recent_alerts,
     get_stock_note,
     get_watchlist,
     init_db,
@@ -144,6 +151,7 @@ def health():
 @app.get("/api/meta")
 def api_meta():
     api_key, model = get_active_gemini_config()
+    alert_cfg = get_alert_config()
     jobs = []
     if scheduler_ref:
         for j in scheduler_ref.get_jobs():
@@ -151,6 +159,14 @@ def api_meta():
     return {
         "ai_configured": bool(api_key),
         "gemini_model": model,
+        "alert_enabled": alert_cfg["enabled"],
+        "alert_configured": alert_cfg["any_configured"],
+        "alert_channels": {
+            "discord": alert_cfg["discord_configured"],
+            "telegram": alert_cfg["telegram_configured"],
+        },
+        "alert_rsi_low": alert_cfg["rsi_low"],
+        "alert_rsi_high": alert_cfg["rsi_high"],
         "fx_rate": round(fetch_usd_krw_rate(), 2),
         "retention_days": DATA_RETENTION_DAYS,
         "db_stats": get_db_stats(),
@@ -192,6 +208,7 @@ def api_dashboard():
     watchlist = get_watchlist(active_only=True)
     stocks = []
     all_signals = []
+    upcoming_events = []
 
     for item in watchlist:
         ticker = item["ticker"]
@@ -207,6 +224,9 @@ def api_dashboard():
         latest_ai = get_latest_ai_report(ticker)
         sc = evaluate_stock_scorecard(ticker, item["name"], ind) if ind else {"score": 0, "grade": "-", "grade_tone": "hold", "tips": [], "signals": []}
         all_signals.extend(sc["signals"])
+        for ev in fetch_stock_events(ticker):
+            if -3 <= ev["d_day"] <= 60:
+                upcoming_events.append({**ev, "ticker": ticker, "name": item["name"]})
         spark = [
             round(float(v), 2)
             for v in df_ind["Close"].dropna().tail(20).tolist()
@@ -272,10 +292,13 @@ def api_dashboard():
         for r in recent_reports
     ]
 
+    upcoming_events.sort(key=lambda x: x["d_day"])
+
     return {
         "indices": indices,
         "market_status": get_market_session_status(indices),
         "signals": all_signals[:4],
+        "upcoming_events": upcoming_events[:6],
         "stocks": stocks,
         "recent_reports": clean_reports,
         "db_stats": get_db_stats(),
@@ -376,6 +399,7 @@ def api_stock_detail(ticker: str, period: str = Query("3mo")):
         "currency": currency,
         "indicators": indicators,
         "levels": {"support": support_price, "resistance": resistance_price},
+        "events": fetch_stock_events(resolved),
         "fundamentals": {k: _clean_num(v) if isinstance(v, (int, float)) else v for k, v in fundamentals.items()},
         "scorecard": scorecard,
         "note": note_out,
@@ -598,6 +622,90 @@ def api_test_ai_settings(req: SettingsSaveRequest):
     model = req.gemini_model.strip() or current_model
     ok, msg = test_gemini_connection(key, model)
     return {"ok": ok, "message": msg}
+
+
+class AlertSettingsRequest(BaseModel):
+    enabled: bool = False
+    discord_webhook: str = ""
+    telegram_token: str = ""
+    telegram_chat_id: str = ""
+    rsi_low: float = 30.0
+    rsi_high: float = 70.0
+
+
+@app.post("/api/settings/alerts")
+def api_save_alert_settings(req: AlertSettingsRequest):
+    set_setting("alert_enabled", "true" if req.enabled else "false")
+    if req.discord_webhook.strip():
+        set_setting("alert_discord_webhook", req.discord_webhook.strip())
+    if req.telegram_token.strip():
+        set_setting("alert_telegram_token", req.telegram_token.strip())
+    if req.telegram_chat_id.strip():
+        set_setting("alert_telegram_chat_id", req.telegram_chat_id.strip())
+    set_setting("alert_rsi_low", str(max(5.0, min(50.0, float(req.rsi_low)))))
+    set_setting("alert_rsi_high", str(max(50.0, min(95.0, float(req.rsi_high)))))
+    return {"saved": True, "enabled": req.enabled}
+
+
+@app.post("/api/settings/alerts/test")
+def api_test_alert_settings(req: AlertSettingsRequest):
+    cfg = get_alert_config()
+    d_url = req.discord_webhook.strip() or cfg["discord_webhook"]
+    tg_tok = req.telegram_token.strip() or cfg["telegram_token"]
+    tg_cid = req.telegram_chat_id.strip() or cfg["telegram_chat_id"]
+    if not d_url and not (tg_tok and tg_cid):
+        return {"ok": False, "message": "Discord 웹훅 URL 또는 Telegram 봇 토큰·채팅 ID를 먼저 입력해 주세요."}
+    res = send_webhook_message(
+        "[STOCKLAB] 알림 웹훅 연결 테스트가 정상적으로 완료되었습니다.",
+        discord_url=d_url,
+        tg_token=tg_tok,
+        tg_chat_id=tg_cid,
+    )
+    ok_chs = [k for k, v in res.items() if v.get("ok")]
+    if ok_chs:
+        return {"ok": True, "message": f"테스트 알림 발송 성공 ({', '.join(ok_chs)})"}
+    return {"ok": False, "message": f"발송 실패: {res}"}
+
+
+@app.get("/api/alerts/recent")
+def api_recent_alerts():
+    rows = get_recent_alerts(limit=15)
+    return {
+        "items": [
+            {
+                "id": r["id"],
+                "ticker": r["ticker"],
+                "rule_key": r["rule_key"],
+                "trade_date": r["trade_date"],
+                "message": r["message"],
+                "channel": r["channel"],
+                "sent_at": str(r["sent_at"])[:16],
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.post("/api/alerts/check")
+def api_check_alerts_now():
+    watchlist = get_watchlist(active_only=True)
+    snapshots = []
+    for item in watchlist:
+        df_ind = load_cached_df(item["ticker"])
+        if df_ind.empty:
+            continue
+        ind = summarize_latest_indicators(df_ind)
+        snapshots.append(
+            {
+                "ticker": item["ticker"],
+                "name": item["name"],
+                "currency": item.get("currency", "KRW"),
+                "date": ind.get("date"),
+                "close": ind.get("close"),
+                "rsi14": ind.get("rsi14"),
+            }
+        )
+    return check_and_dispatch_alerts(snapshots)
 
 
 # ─── GraphRAG Endpoints ───────────────────────────────────────────────────────

@@ -1474,6 +1474,36 @@ select.input {
   align-items: end;
 }
 
+.event-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.event-chip {
+  padding: 11px 14px;
+  border-radius: 9px;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.event-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+
+.event-chip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 @media (max-width: 960px) {
   .grid-3, .grid-4, .grid-2, .bt-grid, .bt-adv-grid, .report-grid, .graph-workspace, .score-grid {
     grid-template-columns: 1fr;

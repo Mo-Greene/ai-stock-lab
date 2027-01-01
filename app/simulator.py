@@ -233,6 +233,7 @@ def sync_market_data(run_ai: bool = False) -> dict[str, Any]:
     ai_ran = 0
     ai_skipped = 0
     errors: list[str] = []
+    snapshots: list[dict[str, Any]] = []
 
     for item in watchlist:
         ticker = item["ticker"]
@@ -245,6 +246,18 @@ def sync_market_data(run_ai: bool = False) -> dict[str, Any]:
                 continue
             updated += 1
             latest_trade_date = df.index[-1].date()
+            df_ind = add_technical_indicators(df)
+            ind = summarize_latest_indicators(df_ind)
+            snapshots.append(
+                {
+                    "ticker": ticker,
+                    "name": name,
+                    "currency": item.get("currency", "KRW"),
+                    "date": ind.get("date"),
+                    "close": ind.get("close"),
+                    "rsi14": ind.get("rsi14"),
+                }
+            )
 
             if can_run_ai:
                 latest = get_latest_ai_report(ticker)
@@ -256,7 +269,6 @@ def sync_market_data(run_ai: bool = False) -> dict[str, Any]:
                         already_analyzed_for_trade_day = True
 
                 if not already_analyzed_for_trade_day:
-                    df_ind = add_technical_indicators(df)
                     analyze_stock_with_ai(ticker, name, df_with_ind=df_ind)
                     ai_ran += 1
                 else:
@@ -265,6 +277,13 @@ def sync_market_data(run_ai: bool = False) -> dict[str, Any]:
             errors.append(f"{ticker}: {e}")
 
     purged = purge_old_data(DATA_RETENTION_DAYS)
+    alert_res = {}
+    try:
+        from alerts import check_and_dispatch_alerts
+        alert_res = check_and_dispatch_alerts(snapshots)
+    except Exception as e:
+        errors.append(f"알림 점검 오류: {e}")
+
     graph_res = {}
     try:
         from graph_rag import sync_knowledge_graph
@@ -277,6 +296,7 @@ def sync_market_data(run_ai: bool = False) -> dict[str, Any]:
         "ai_ran": ai_ran,
         "ai_skipped": ai_skipped,
         "purged": purged,
+        "alerts": alert_res,
         "graph": graph_res,
         "errors": errors,
     }

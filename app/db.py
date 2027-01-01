@@ -134,6 +134,20 @@ def init_db():
                     memo TEXT NOT NULL DEFAULT '',
                     updated_at TIMESTAMPTZ DEFAULT NOW()
                 );
+
+                CREATE TABLE IF NOT EXISTS alert_logs (
+                    id SERIAL PRIMARY KEY,
+                    ticker TEXT NOT NULL,
+                    rule_key TEXT NOT NULL,
+                    trade_date TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL,
+                    channel TEXT NOT NULL DEFAULT 'log_only',
+                    sent_at TIMESTAMPTZ DEFAULT NOW(),
+                    UNIQUE (ticker, rule_key, trade_date)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_alert_logs_sent
+                    ON alert_logs (sent_at DESC);
                 """
             )
 
@@ -176,12 +190,18 @@ def purge_old_data(retention_days: int = DATA_RETENTION_DAYS) -> dict[str, int]:
                 (days,),
             )
             deleted_edges = cur.rowcount
+            cur.execute(
+                "DELETE FROM alert_logs WHERE sent_at < NOW() - (%s * INTERVAL '1 day')",
+                (days,),
+            )
+            deleted_alerts = cur.rowcount
     return {
         "retention_days": days,
         "deleted_prices": deleted_prices,
         "deleted_reports": deleted_reports,
         "deleted_news": deleted_news,
         "deleted_edges": deleted_edges,
+        "deleted_alerts": deleted_alerts,
     }
 
 
@@ -631,3 +651,46 @@ def upsert_stock_note(
                 """,
                 (ticker, target_buy, target_sell, memo),
             )
+
+
+# ─── Alert Logs (90-day retention) ────────────────────────────────────────────
+def has_alert_been_sent(ticker: str, rule_key: str, trade_date: str) -> bool:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1 FROM alert_logs
+                WHERE ticker = %s AND rule_key = %s AND trade_date = %s
+                """,
+                (ticker, rule_key, trade_date or ""),
+            )
+            return cur.fetchone() is not None
+
+
+def log_alert(ticker: str, rule_key: str, trade_date: str, message: str, channel: str = "log_only"):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO alert_logs (ticker, rule_key, trade_date, message, channel, sent_at)
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (ticker, rule_key, trade_date) DO UPDATE
+                SET message = EXCLUDED.message, channel = EXCLUDED.channel, sent_at = NOW()
+                """,
+                (ticker, rule_key, trade_date or "", message[:400], channel),
+            )
+
+
+def get_recent_alerts(limit: int = 15) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, ticker, rule_key, trade_date, message, channel, sent_at
+                FROM alert_logs
+                ORDER BY sent_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            return list(cur.fetchall())

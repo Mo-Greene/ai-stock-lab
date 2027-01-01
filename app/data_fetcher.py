@@ -1,4 +1,5 @@
 from datetime import date, datetime, timedelta
+import time
 from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -336,3 +337,113 @@ def summarize_latest_indicators(df: pd.DataFrame) -> dict[str, Any]:
         "bb_lower": _safe("BB_LOWER"),
         "vol_ratio": _safe("VOL_RATIO"),
     }
+
+
+# ─── Real Corporate Calendar / Earnings & Ex-Dividend Events ──────────────────
+_EVENTS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_EVENTS_TTL_SECONDS = 6 * 3600
+
+
+def _coerce_event_date(raw: Any) -> date | None:
+    if raw is None:
+        return None
+    if isinstance(raw, list) and raw:
+        raw = raw[0]
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, (int, float)) and raw > 1_000_000_000:
+        try:
+            return datetime.fromtimestamp(float(raw)).date()
+        except Exception:
+            return None
+    if isinstance(raw, str) and len(raw) >= 10:
+        try:
+            return date.fromisoformat(raw[:10])
+        except Exception:
+            return None
+    return None
+
+
+def extract_calendar_events(
+    calendar_data: dict[str, Any] | None,
+    info_data: dict[str, Any] | None = None,
+    today: date | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Pure parser for real Yahoo Finance calendar/info fields.
+    Returns chronological earnings & ex-dividend events with D-day labels.
+    Never fabricates events when upstream fields are missing.
+    """
+    ref_day = today or date.today()
+    cal = calendar_data if isinstance(calendar_data, dict) else {}
+    info = info_data if isinstance(info_data, dict) else {}
+    events: list[dict[str, Any]] = []
+
+    earnings_dt = (
+        _coerce_event_date(cal.get("Earnings Date"))
+        or _coerce_event_date(info.get("earningsTimestamp"))
+        or _coerce_event_date(info.get("earningsTimestampStart"))
+    )
+    if earnings_dt:
+        d_day = (earnings_dt - ref_day).days
+        if -7 <= d_day <= 120:
+            eps_est = cal.get("Earnings Average")
+            detail = f"EPS 컨센서스 {float(eps_est):.2f}" if isinstance(eps_est, (int, float)) else "실적 발표 예정"
+            events.append(
+                {
+                    "type": "earnings",
+                    "label": "실적 발표",
+                    "date": earnings_dt.isoformat(),
+                    "d_day": d_day,
+                    "d_label": "D-Day" if d_day == 0 else (f"D-{d_day}" if d_day > 0 else f"D+{abs(d_day)}"),
+                    "detail": detail,
+                }
+            )
+
+    ex_div_dt = (
+        _coerce_event_date(cal.get("Ex-Dividend Date"))
+        or _coerce_event_date(info.get("exDividendDate"))
+    )
+    if ex_div_dt:
+        d_day = (ex_div_dt - ref_day).days
+        if -7 <= d_day <= 120:
+            events.append(
+                {
+                    "type": "dividend",
+                    "label": "배당락일",
+                    "date": ex_div_dt.isoformat(),
+                    "d_day": d_day,
+                    "d_label": "D-Day" if d_day == 0 else (f"D-{d_day}" if d_day > 0 else f"D+{abs(d_day)}"),
+                    "detail": "배당 기준 배당락일",
+                }
+            )
+
+    events.sort(key=lambda x: x["d_day"])
+    return events
+
+
+def fetch_stock_events(ticker: str) -> list[dict[str, Any]]:
+    now_ts = time.time()
+    cached = _EVENTS_CACHE.get(ticker)
+    if cached and (now_ts - cached[0]) < _EVENTS_TTL_SECONDS:
+        return cached[1]
+
+    cal_data: dict[str, Any] = {}
+    info_data: dict[str, Any] = {}
+    try:
+        tk = yf.Ticker(ticker)
+        raw_cal = tk.calendar
+        if isinstance(raw_cal, dict):
+            cal_data = raw_cal
+        try:
+            info_data = tk.info or {}
+        except Exception:
+            info_data = {}
+    except Exception:
+        pass
+
+    events = extract_calendar_events(cal_data, info_data)
+    _EVENTS_CACHE[ticker] = (now_ts, events)
+    return events

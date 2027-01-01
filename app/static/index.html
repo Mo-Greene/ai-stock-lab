@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
   <script src="https://unpkg.com/cytoscape@3.30.4/dist/cytoscape.min.js"></script>
 </head>
@@ -98,6 +98,17 @@
         <div id="dash-signals" class="signal-grid"></div>
       </div>
 
+      <!-- Upcoming Real Earnings & Ex-Dividend Calendar -->
+      <div id="dash-events-wrap" class="card hidden">
+        <div class="card-head compact-head">
+          <div>
+            <h2 class="h2">다가오는 실적 · 배당 일정</h2>
+            <span class="sub">Yahoo Finance 공시·실적 캘린더 기준 · 이벤트 전후 변동성 체크</span>
+          </div>
+        </div>
+        <div id="dash-events" class="event-strip"></div>
+      </div>
+
       <!-- Watchlist Real Data & Recent AI Reports -->
       <div class="card">
         <div class="card-head">
@@ -179,6 +190,7 @@
             <h1 id="an-name" class="h1">-</h1>
             <span id="an-ticker" class="tag mono">-</span>
             <span id="an-market" class="tag">-</span>
+            <span id="an-event-badge" class="pill hold hidden"></span>
           </div>
           <div class="hero-price-line">
             <span id="an-price" class="price-big mono">-</span>
@@ -612,6 +624,55 @@
       <div class="card">
         <div class="card-head">
           <div>
+            <h2 class="h2">목표가 · RSI 임계치 알림 (Discord / Telegram)</h2>
+            <span class="sub">종목 분석 [내 투자 메모]의 목표가와 RSI 과매도·과매수 도달 시 장마감 동기화마다 자동 발송합니다.</span>
+          </div>
+          <span id="alert-status-chip" class="meta-chip off">미설정</span>
+        </div>
+        <form id="alert-settings-form" class="form-stack">
+          <div class="grid-3">
+            <div class="field">
+              <label>자동 알림 활성화</label>
+              <label class="check-pill" style="height: 38px; justify-content: flex-start;">
+                <input id="set-alert-enabled" type="checkbox" />
+                <span>동기화 시 웹훅 알림 발송</span>
+              </label>
+            </div>
+            <div class="field">
+              <label>RSI 과매도 임계치 (이하)</label>
+              <input id="set-alert-rsi-low" class="input mono" type="number" min="5" max="50" step="1" value="30" />
+            </div>
+            <div class="field">
+              <label>RSI 과매수 임계치 (이상)</label>
+              <input id="set-alert-rsi-high" class="input mono" type="number" min="50" max="95" step="1" value="70" />
+            </div>
+          </div>
+          <div class="grid-3">
+            <div class="field">
+              <label>Discord Webhook URL (선택)</label>
+              <input id="set-alert-discord" class="input mono" type="password" placeholder="변경 시에만 입력 (DB 내부 보관)" />
+            </div>
+            <div class="field">
+              <label>Telegram Bot Token (선택)</label>
+              <input id="set-alert-tg-token" class="input mono" type="password" placeholder="변경 시에만 입력 (DB 내부 보관)" />
+            </div>
+            <div class="field">
+              <label>Telegram Chat ID (선택)</label>
+              <input id="set-alert-tg-chat" class="input mono" type="text" placeholder="예: 123456789" />
+            </div>
+          </div>
+          <div class="actions">
+            <button type="submit" class="btn btn-primary">알림 설정 저장</button>
+            <button type="button" id="btn-test-alert" class="btn btn-secondary">테스트 발송</button>
+            <button type="button" id="btn-check-alerts" class="btn btn-secondary">지금 조건 점검</button>
+          </div>
+        </form>
+        <div id="settings-alert-logs" class="jobs-list" style="margin-top: 14px; margin-bottom: 0;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
             <h2 class="h2">관심 종목 관리</h2>
             <span class="sub">국내 6자리 코드(005930) 또는 미국 티커(NVDA) 입력 시 자동으로 시장을 판별합니다.</span>
           </div>
@@ -648,6 +709,6 @@
   </main>
 
   <div id="toast-root" class="toast-root"></div>
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>

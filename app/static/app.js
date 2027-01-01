@@ -305,6 +305,34 @@ async function loadDashboard() {
       sigWrap.classList.add("hidden");
     }
 
+    // Upcoming real earnings / ex-dividend calendar strip
+    const evs = data.upcoming_events || [];
+    const evWrap = document.getElementById("dash-events-wrap");
+    if (evs.length > 0) {
+      evWrap.classList.remove("hidden");
+      const evEl = document.getElementById("dash-events");
+      evEl.innerHTML = evs
+        .map(
+          (ev) => `
+          <div class="event-chip" data-open-ticker="${ev.ticker}">
+            <div class="event-chip-top">
+              <strong>${ev.name}</strong>
+              <span class="pill ${ev.type === "earnings" ? "buy" : "hold"} mono">${ev.label} ${ev.d_label}</span>
+            </div>
+            <div class="sub mono">${ev.date} · ${ev.detail}</div>
+          </div>`
+        )
+        .join("");
+      evEl.querySelectorAll("[data-open-ticker]").forEach((card) => {
+        card.addEventListener("click", () => {
+          state.analysisTicker = card.dataset.openTicker;
+          switchView("analysis");
+        });
+      });
+    } else {
+      evWrap.classList.add("hidden");
+    }
+
     // Market session status + DB summary
     const st = data.db_stats || {};
     const ms = data.market_status || {};
@@ -464,6 +492,16 @@ function renderAnalysisHeader(data) {
   document.getElementById("an-name").textContent = data.name;
   document.getElementById("an-ticker").textContent = data.ticker;
   document.getElementById("an-market").textContent = `${data.market} · ${data.currency}`;
+  const evBadge = document.getElementById("an-event-badge");
+  const nextEv = (data.events || [])[0];
+  if (evBadge) {
+    if (nextEv) {
+      evBadge.textContent = `${nextEv.label} ${nextEv.d_label} (${nextEv.date.slice(5)})`;
+      evBadge.className = `pill ${nextEv.type === "earnings" ? "buy" : "hold"} mono`;
+    } else {
+      evBadge.className = "pill hold hidden";
+    }
+  }
   document.getElementById("an-price").textContent = fmtMoney(ind.close, data.currency);
 
   const d1 = document.getElementById("an-ret1d");
@@ -977,6 +1015,53 @@ function renderSettings() {
         </div>`
       )
       .join("");
+
+    // Alert settings state
+    const enEl = document.getElementById("set-alert-enabled");
+    if (enEl) enEl.checked = Boolean(state.meta.alert_enabled);
+    const lowEl = document.getElementById("set-alert-rsi-low");
+    if (lowEl) lowEl.value = state.meta.alert_rsi_low ?? 30;
+    const highEl = document.getElementById("set-alert-rsi-high");
+    if (highEl) highEl.value = state.meta.alert_rsi_high ?? 70;
+    const chip = document.getElementById("alert-status-chip");
+    if (chip) {
+      const chs = state.meta.alert_channels || {};
+      const activeNames = [chs.discord ? "Discord" : null, chs.telegram ? "Telegram" : null].filter(Boolean);
+      if (state.meta.alert_enabled && activeNames.length) {
+        chip.textContent = `활성 · ${activeNames.join("+")}`;
+        chip.className = "meta-chip on";
+      } else if (activeNames.length) {
+        chip.textContent = `연결됨 (${activeNames.join("+")}) · 비활성`;
+        chip.className = "meta-chip off";
+      } else {
+        chip.textContent = "웹훅 미설정";
+        chip.className = "meta-chip off";
+      }
+    }
+    loadRecentAlerts();
+  }
+}
+
+async function loadRecentAlerts() {
+  const el = document.getElementById("settings-alert-logs");
+  if (!el) return;
+  try {
+    const res = await apiFetch("/api/alerts/recent");
+    const items = res.items || [];
+    el.innerHTML = items.length
+      ? items
+          .slice(0, 5)
+          .map(
+            (a) => `
+          <div class="job-row">
+            <span>${a.message}</span>
+            <span class="mono sub">${a.sent_at} · ${a.channel}</span>
+          </div>`
+          )
+          .join("")
+      : `<div class="sub">최근 발송·기록된 알림이 없습니다.</div>`;
+  } catch {
+    el.innerHTML = "";
   }
 }
 
@@ -1748,6 +1833,55 @@ document.addEventListener("DOMContentLoaded", async () => {
       toast(`정리 완료 · 시세 ${p.deleted_prices}건 · 리포트 ${p.deleted_reports}건 삭제`);
       await loadMetaAndWatchlist();
       renderSettings();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // Alert webhook settings & test
+  const readAlertPayload = () => ({
+    enabled: document.getElementById("set-alert-enabled").checked,
+    discord_webhook: document.getElementById("set-alert-discord").value.trim(),
+    telegram_token: document.getElementById("set-alert-tg-token").value.trim(),
+    telegram_chat_id: document.getElementById("set-alert-tg-chat").value.trim(),
+    rsi_low: Number(document.getElementById("set-alert-rsi-low").value || 30),
+    rsi_high: Number(document.getElementById("set-alert-rsi-high").value || 70),
+  });
+
+  document.getElementById("alert-settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiFetch("/api/settings/alerts", {
+        method: "POST",
+        body: JSON.stringify(readAlertPayload()),
+      });
+      document.getElementById("set-alert-discord").value = "";
+      document.getElementById("set-alert-tg-token").value = "";
+      toast("알림 설정을 저장했습니다.");
+      await loadMetaAndWatchlist();
+      renderSettings();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  document.getElementById("btn-test-alert").addEventListener("click", async () => {
+    try {
+      const res = await apiFetch("/api/settings/alerts/test", {
+        method: "POST",
+        body: JSON.stringify(readAlertPayload()),
+      });
+      toast(res.message, res.ok ? "ok" : "err");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  document.getElementById("btn-check-alerts").addEventListener("click", async () => {
+    try {
+      const res = await apiFetch("/api/alerts/check", { method: "POST" });
+      toast(`조건 점검 완료 · 감지 ${res.matched || 0}건 · 신규 발송 ${res.sent || 0}건`);
+      await loadRecentAlerts();
     } catch (err) {
       toast(err.message, "err");
     }
