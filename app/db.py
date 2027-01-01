@@ -126,6 +126,14 @@ def init_db():
 
                 CREATE INDEX IF NOT EXISTS idx_kg_news_created
                     ON kg_news (created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS stock_notes (
+                    ticker TEXT PRIMARY KEY,
+                    target_buy DOUBLE PRECISION,
+                    target_sell DOUBLE PRECISION,
+                    memo TEXT NOT NULL DEFAULT '',
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
+                );
                 """
             )
 
@@ -586,3 +594,40 @@ def get_kg_news_for_nodes(node_ids: list[str], limit: int = 20) -> list[dict[str
                 (node_ids, limit),
             )
             return list(cur.fetchall())
+
+
+# ─── Stock Investment Notes (Permanent — NOT purged by 90-day retention) ──────
+def get_stock_note(ticker: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM stock_notes WHERE ticker = %s", (ticker,))
+            return cur.fetchone()
+
+
+def get_all_stock_notes() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM stock_notes ORDER BY updated_at DESC")
+            return list(cur.fetchall())
+
+
+def upsert_stock_note(
+    ticker: str,
+    memo: str,
+    target_buy: float | None = None,
+    target_sell: float | None = None,
+):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO stock_notes (ticker, target_buy, target_sell, memo, updated_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (ticker) DO UPDATE
+                SET target_buy = EXCLUDED.target_buy,
+                    target_sell = EXCLUDED.target_sell,
+                    memo = EXCLUDED.memo,
+                    updated_at = NOW()
+                """,
+                (ticker, target_buy, target_sell, memo),
+            )

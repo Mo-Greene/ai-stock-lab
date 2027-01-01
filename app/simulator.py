@@ -499,3 +499,62 @@ def run_backtest(
             "num_trades": int(len(trades_df)),
         },
     }
+
+
+def compare_all_strategies(
+    df: pd.DataFrame,
+    initial_capital: float = 10_000_000.0,
+    stop_loss_pct: float = 0.0,
+    take_profit_pct: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Runs all 4 built-in strategies + Buy & Hold benchmark and returns a ranked comparison table."""
+    specs = [
+        ("SMA_CROSS", "이동평균선 교차 (20/60)", {"short_window": 20, "long_window": 60}),
+        ("RSI_REVERSAL", "RSI 역추세 (32/70)", {"rsi_buy": 32, "rsi_sell": 70}),
+        ("BB_REVERSION", "볼린저밴드 반등 (20, 2σ)", {"bb_window": 20, "bb_std": 2.0}),
+        ("MONTHLY_DCA", "월 정액 적립식 (DCA)", {}),
+    ]
+    rows = []
+    bh_ref = None
+    for code, label, params in specs:
+        res = run_backtest(
+            df,
+            strategy=code,
+            initial_capital=initial_capital,
+            fee_pct=0.015,
+            stop_loss_pct=stop_loss_pct,
+            take_profit_pct=take_profit_pct,
+            params=params,
+        )
+        m = res["metrics"]
+        if bh_ref is None:
+            eq = res["equity_df"]["bh_value"]
+            bh_mdd = float(((eq / eq.cummax() - 1) * 100).min())
+            bh_dr = eq.pct_change().dropna()
+            bh_sharpe = float((bh_dr.mean() / bh_dr.std()) * np.sqrt(252)) if len(bh_dr) > 2 and bh_dr.std() > 0 else 0.0
+            bh_ref = {
+                "strategy": "BUY_AND_HOLD",
+                "label": "단순 보유 (벤치마크)",
+                "total_return_pct": m["bh_return_pct"],
+                "alpha_pct": 0.0,
+                "mdd_pct": round(bh_mdd, 2),
+                "sharpe": round(bh_sharpe, 2),
+                "win_rate_pct": None,
+                "num_trades": 1,
+            }
+        rows.append(
+            {
+                "strategy": code,
+                "label": label,
+                "total_return_pct": m["total_return_pct"],
+                "alpha_pct": m["alpha_pct"],
+                "mdd_pct": m["mdd_pct"],
+                "sharpe": m["sharpe"],
+                "win_rate_pct": m["win_rate_pct"],
+                "num_trades": m["num_trades"],
+            }
+        )
+    if bh_ref:
+        rows.append(bh_ref)
+    rows.sort(key=lambda x: x["total_return_pct"], reverse=True)
+    return rows

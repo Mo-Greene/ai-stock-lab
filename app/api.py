@@ -30,13 +30,16 @@ from data_fetcher import (
 from db import (
     add_watchlist_item,
     get_ai_reports,
+    get_all_stock_notes,
     get_db_stats,
     get_latest_ai_report,
+    get_stock_note,
     get_watchlist,
     init_db,
     purge_old_data,
     remove_watchlist_item,
     set_setting,
+    upsert_stock_note,
 )
 from scheduler import start_background_scheduler
 from graph_rag import (
@@ -48,6 +51,7 @@ from graph_rag import (
 )
 from simulator import (
     classify_technical_signal,
+    compare_all_strategies,
     evaluate_stock_scorecard,
     load_cached_df,
     run_backtest,
@@ -191,7 +195,10 @@ def api_dashboard():
 
     for item in watchlist:
         ticker = item["ticker"]
-        df_ind = fetch_ohlcv_with_indicators(ticker, period="3mo", save_db=True)
+        try:
+            df_ind = fetch_ohlcv_with_indicators(ticker, period="3mo", save_db=True)
+        except Exception:
+            df_ind = pd.DataFrame()
         if df_ind.empty:
             df_ind = load_cached_df(ticker)
 
@@ -200,6 +207,10 @@ def api_dashboard():
         latest_ai = get_latest_ai_report(ticker)
         sc = evaluate_stock_scorecard(ticker, item["name"], ind) if ind else {"score": 0, "grade": "-", "grade_tone": "hold", "tips": [], "signals": []}
         all_signals.extend(sc["signals"])
+        spark = [
+            round(float(v), 2)
+            for v in df_ind["Close"].dropna().tail(20).tolist()
+        ] if not df_ind.empty else []
 
         stocks.append(
             {
@@ -214,6 +225,7 @@ def api_dashboard():
                 "ret_20d_pct": ind.get("ret_20d_pct"),
                 "rsi14": ind.get("rsi14"),
                 "vol_ratio": ind.get("vol_ratio"),
+                "sparkline": spark,
                 "signal_label": sig_label,
                 "signal_tone": sig_tone,
                 "score": sc["score"],
@@ -343,6 +355,19 @@ def api_stock_detail(ticker: str, period: str = Query("3mo")):
         )
 
     scorecard = evaluate_stock_scorecard(resolved, display_name, indicators, fundamentals)
+    support_price = _clean_num(df_ind["Low"].tail(60).min()) if not df_ind.empty else None
+    resistance_price = _clean_num(df_ind["High"].tail(60).max()) if not df_ind.empty else None
+    note_row = get_stock_note(resolved)
+    note_out = (
+        {
+            "target_buy": _clean_num(note_row.get("target_buy")),
+            "target_sell": _clean_num(note_row.get("target_sell")),
+            "memo": note_row.get("memo") or "",
+            "updated_at": str(note_row.get("updated_at"))[:16] if note_row.get("updated_at") else None,
+        }
+        if note_row
+        else {"target_buy": None, "target_sell": None, "memo": "", "updated_at": None}
+    )
 
     return {
         "ticker": resolved,
@@ -350,12 +375,31 @@ def api_stock_detail(ticker: str, period: str = Query("3mo")):
         "market": market,
         "currency": currency,
         "indicators": indicators,
+        "levels": {"support": support_price, "resistance": resistance_price},
         "fundamentals": {k: _clean_num(v) if isinstance(v, (int, float)) else v for k, v in fundamentals.items()},
         "scorecard": scorecard,
+        "note": note_out,
         "chart": _df_to_chart_series(df_ind),
         "news": news,
         "reports": clean_reports,
     }
+
+
+class StockNoteRequest(BaseModel):
+    target_buy: float | None = None
+    target_sell: float | None = None
+    memo: str = ""
+
+
+@app.post("/api/stock/{ticker}/note")
+def api_save_stock_note(ticker: str, req: StockNoteRequest):
+    upsert_stock_note(
+        ticker=ticker.strip().upper(),
+        memo=req.memo.strip(),
+        target_buy=req.target_buy,
+        target_sell=req.target_sell,
+    )
+    return {"saved": True, "ticker": ticker.strip().upper()}
 
 
 class AnalyzeRequest(BaseModel):
@@ -482,6 +526,54 @@ def api_backtest(req: BacktestRequest):
         "overlays": bt_overlays,
         "markers": markers,
         "trades": trades_list,
+    }
+
+
+class BacktestCompareRequest(BaseModel):
+    ticker: str
+    period: str = "1y"
+    initial_capital: float = 10_000_000
+    stop_loss_pct: float = 0.0
+    take_profit_pct: float = 0.0
+
+
+@app.post("/api/backtest/compare")
+def api_backtest_compare(req: BacktestCompareRequest):
+    try:
+        resolved, auto_name, market, currency = normalize_ticker(req.ticker)
+        wl = {w["ticker"]: w for w in get_watchlist(active_only=False)}
+        name = wl[resolved]["name"] if resolved in wl else auto_name
+        raw_df = fetch_ohlcv(resolved, period=req.period, save_db=False)
+        rows = compare_all_strategies(
+            raw_df,
+            initial_capital=req.initial_capital,
+            stop_loss_pct=req.stop_loss_pct,
+            take_profit_pct=req.take_profit_pct,
+        )
+        return {"ticker": resolved, "name": name, "period": req.period, "rows": rows}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/export/config")
+def api_export_config():
+    """Exports non-secret user configuration (watchlist + investment notes) as JSON backup."""
+    wl = get_watchlist(active_only=False)
+    notes = get_all_stock_notes()
+    return {
+        "watchlist": [
+            {"ticker": w["ticker"], "name": w["name"], "market": w["market"], "currency": w["currency"]}
+            for w in wl
+        ],
+        "notes": [
+            {
+                "ticker": n["ticker"],
+                "target_buy": _clean_num(n.get("target_buy")),
+                "target_sell": _clean_num(n.get("target_sell")),
+                "memo": n.get("memo") or "",
+            }
+            for n in notes
+        ],
     }
 
 

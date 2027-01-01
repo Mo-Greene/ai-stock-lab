@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
   <script src="https://unpkg.com/cytoscape@3.30.4/dist/cytoscape.min.js"></script>
 </head>
@@ -113,11 +113,26 @@
         </div>
 
         <div id="dash-tab-stocks" class="subpanel active">
+          <div class="table-controls">
+            <div class="segmented" id="dash-market-filter">
+              <button class="seg active" data-market="ALL">전체</button>
+              <button class="seg" data-market="KR">국내</button>
+              <button class="seg" data-market="US">미국</button>
+            </div>
+            <select id="dash-sort-select" class="input compact-select">
+              <option value="default">기본 정렬</option>
+              <option value="score_desc">컨디션 높은순</option>
+              <option value="ret1d_desc">1일 등락률 높은순</option>
+              <option value="ret20d_desc">20일 수익률 높은순</option>
+              <option value="rsi_asc">RSI 낮은순 (과매도)</option>
+            </select>
+          </div>
           <div class="table-wrap">
             <table class="table">
               <thead>
                 <tr>
                   <th>종목</th>
+                  <th>20일 추세</th>
                   <th class="num">현재가</th>
                   <th class="num">1일</th>
                   <th class="num">5일</th>
@@ -195,9 +210,11 @@
             <label class="check-pill"><input type="checkbox" id="toggle-sma20" checked /><span>20일선</span></label>
             <label class="check-pill"><input type="checkbox" id="toggle-sma60" checked /><span>60일선</span></label>
             <label class="check-pill"><input type="checkbox" id="toggle-bb" /><span>볼린저밴드</span></label>
+            <label class="check-pill"><input type="checkbox" id="toggle-sr" /><span>지지·저항</span></label>
             <label class="check-pill"><input type="checkbox" id="toggle-rsi" /><span>RSI</span></label>
           </div>
         </div>
+        <div id="chart-ohlcv-bar" class="ohlcv-bar mono">차트에 마우스를 올리면 일자별 시가·고가·저가·종가가 표시됩니다</div>
         <div id="analysis-candle-chart" class="chart-area" style="height: 400px;"></div>
         <div id="rsi-section" class="rsi-wrap hidden">
           <div class="rsi-head">
@@ -227,6 +244,7 @@
             <button class="subtab active" data-target="an-tab-report">AI 애널리스트 리포트</button>
             <button class="subtab" data-target="an-tab-news">최신 뉴스</button>
             <button class="subtab" data-target="an-tab-history">최근 90일 분석 기록</button>
+            <button class="subtab" data-target="an-tab-note">내 투자 메모</button>
           </div>
           <span id="an-report-meta" class="sub mono">-</span>
         </div>
@@ -257,6 +275,29 @@
             </table>
           </div>
         </div>
+
+        <div id="an-tab-note" class="subpanel">
+          <form id="stock-note-form" class="form-stack">
+            <div class="grid-2">
+              <div class="field">
+                <label>목표 매수가 (선택)</label>
+                <input id="note-target-buy" class="input mono" type="number" step="any" placeholder="예: 165000" />
+              </div>
+              <div class="field">
+                <label>목표 매도 / 손절가 (선택)</label>
+                <input id="note-target-sell" class="input mono" type="number" step="any" placeholder="예: 210000" />
+              </div>
+            </div>
+            <div class="field">
+              <label>종목 투자 아이디어 · 체크 메모 (90일 삭제 제외, 영구 보관)</label>
+              <textarea id="note-memo" class="input textarea" rows="4" placeholder="진입 근거, 실적 발표 일정, 리스크 체크 사항 등을 자유롭게 기록하세요."></textarea>
+            </div>
+            <div class="actions" style="justify-content: space-between;">
+              <span id="note-updated-at" class="sub mono"></span>
+              <button type="submit" class="btn btn-primary">메모 저장</button>
+            </div>
+          </form>
+        </div>
       </div>
     </section>
 
@@ -273,8 +314,16 @@
         </div>
       </div>
 
-      <!-- Focus Ticker Chips -->
-      <div id="graph-chips" class="chip-bar"></div>
+      <!-- Focus Ticker Chips & Evidence Filter -->
+      <div class="graph-toolbar">
+        <div id="graph-chips" class="chip-bar"></div>
+        <div class="segmented" id="graph-ev-filter">
+          <button class="seg active" data-ev="ALL">전체 근거</button>
+          <button class="seg" data-ev="stat">실측 통계</button>
+          <button class="seg" data-ev="news">실제 뉴스</button>
+          <button class="seg" data-ev="meta">공식 섹터</button>
+        </div>
+      </div>
 
       <!-- Master-Detail Graph Workspace -->
       <div class="graph-workspace">
@@ -393,8 +442,9 @@
               <option value="MONTHLY_DCA">월 정액 적립식</option>
             </select>
           </div>
-          <div class="field bt-submit-field">
-            <button id="btn-run-backtest" type="submit" class="btn btn-primary full">시뮬레이션 실행</button>
+          <div class="field bt-submit-field bt-btn-pair">
+            <button id="btn-run-backtest" type="submit" class="btn btn-primary">실행</button>
+            <button id="btn-compare-strategies" type="button" class="btn btn-secondary">전체 비교</button>
           </div>
         </div>
 
@@ -431,6 +481,7 @@
             <button class="subtab active" data-target="bt-tab-equity">수익률 비교</button>
             <button class="subtab" data-target="bt-tab-candles">매매 타점 차트</button>
             <button class="subtab" data-target="bt-tab-trades">체결 내역 <span id="bt-trades-count" class="count mono">0</span></button>
+            <button class="subtab" data-target="bt-tab-compare">4개 전략 비교</button>
           </div>
           <div class="bt-head-right">
             <div id="bt-eq-legend" class="legend">
@@ -454,6 +505,9 @@
         </div>
 
         <div id="bt-tab-trades" class="subpanel">
+          <div class="table-controls" style="justify-content:flex-end">
+            <button id="btn-export-csv" type="button" class="btn btn-secondary btn-sm">체결 내역 CSV 다운로드</button>
+          </div>
           <div class="table-wrap">
             <table class="table">
               <thead>
@@ -468,6 +522,27 @@
               </thead>
               <tbody id="bt-trades-body">
                 <tr><td colspan="6" class="empty">실행 결과가 없습니다.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="bt-tab-compare" class="subpanel">
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>순위</th>
+                  <th>전략</th>
+                  <th class="num">총 수익률</th>
+                  <th class="num">보유 대비</th>
+                  <th class="num">최대낙폭 (MDD)</th>
+                  <th class="num">샤프 비율</th>
+                  <th class="num">승률 · 매매수</th>
+                </tr>
+              </thead>
+              <tbody id="bt-compare-body">
+                <tr><td colspan="7" class="empty">상단의 [전체 비교] 버튼을 누르면 4개 전략과 단순 보유 성과를 한 번에 비교합니다.</td></tr>
               </tbody>
             </table>
           </div>
@@ -523,10 +598,13 @@
           <div id="settings-jobs-list" class="jobs-list"></div>
           <div class="divider-row">
             <div>
-              <div class="row-title">오래된 데이터 즉시 정리</div>
-              <div class="sub">90일 이전 시세 및 리포트를 지금 바로 삭제합니다.</div>
+              <div class="row-title">오래된 데이터 정리 · 설정 백업</div>
+              <div class="sub">90일 이전 데이터를 삭제하거나 관심종목·메모를 JSON으로 백업합니다.</div>
             </div>
-            <button id="btn-purge-db" class="btn btn-danger">지금 정리</button>
+            <div class="actions">
+              <button id="btn-export-config" class="btn btn-secondary">JSON 백업</button>
+              <button id="btn-purge-db" class="btn btn-danger">지금 정리</button>
+            </div>
           </div>
         </div>
       </div>
@@ -543,6 +621,15 @@
           <input id="wl-name-in" class="input" type="text" placeholder="표시명 (선택)" />
           <button type="submit" class="btn btn-primary">추가</button>
         </form>
+        <div class="quick-prompts" style="margin-top: 10px;">
+          <span class="sub">빠른 추가:</span>
+          <button type="button" class="prompt-chip preset-ticker" data-tk="005380" data-nm="현대차">현대차</button>
+          <button type="button" class="prompt-chip preset-ticker" data-tk="035720" data-nm="카카오">카카오</button>
+          <button type="button" class="prompt-chip preset-ticker" data-tk="TSLA" data-nm="Tesla">Tesla</button>
+          <button type="button" class="prompt-chip preset-ticker" data-tk="MSFT" data-nm="Microsoft">Microsoft</button>
+          <button type="button" class="prompt-chip preset-ticker" data-tk="QQQ" data-nm="Nasdaq 100 ETF">QQQ</button>
+          <button type="button" class="prompt-chip preset-ticker" data-tk="TLT" data-nm="미국 20년 국채 ETF">TLT</button>
+        </div>
         <div class="table-wrap" style="margin-top: 16px;">
           <table class="table">
             <thead>
@@ -561,6 +648,6 @@
   </main>
 
   <div id="toast-root" class="toast-root"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>
