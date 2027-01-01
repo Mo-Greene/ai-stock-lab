@@ -1,0 +1,32 @@
+services:
+  stock-db:
+    image: postgres:16-alpine
+    container_name: stock-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: stocklab
+      POSTGRES_USER: stocklab
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      TZ: Asia/Seoul
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stocklab -d stocklab"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  stock-app:
+    build: .
+    container_name: stock-app
+    restart: unless-stopped
+    depends_on:
+      stock-db:
+        condition: service_healthy
+    ports:
+      - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-8501}:8501"
+    environment:
+      DATABASE_URL: postgresql://stocklab:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@stock-db:5432/stocklab
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      TZ: Asia/Seoul

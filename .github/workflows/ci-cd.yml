@@ -1,0 +1,82 @@
+name: CI & Deploy to MiniPC
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Secret Scan, Lint & Docker Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify no sensitive files are tracked in git
+        run: |
+          if git ls-files | grep -E '(^\.env$|\.env\.|(\.pem|\.key)$|id_ed25519|id_rsa)'; then
+            echo "ERROR: Sensitive file is tracked in git!"
+            exit 1
+          fi
+          if git grep -nE '(AIza[0-9A-Za-z_-]{35}|BEGIN (OPENSSH|RSA|EC) PRIVATE KEY|sk-[A-Za-z0-9]{20,})' -- ':!.github/workflows/ci-cd.yml'; then
+            echo "ERROR: Potential secret key detected in repository!"
+            exit 1
+          fi
+
+      - name: Python syntax check
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m py_compile app/*.py
+
+      - name: Docker image build check
+        run: docker build -t stocklab-ci:test .
+
+  deploy:
+    name: Deploy via Tailscale SSH
+    needs: ci
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Connect to Tailscale (Ephemeral)
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.DEPLOY_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Sync application files (preserving server .env and pgdata)
+        run: |
+          rsync -avz --delete \
+            --exclude='.git' \
+            --exclude='.env' \
+            --exclude='pgdata' \
+            --exclude='__pycache__' \
+            -e "ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=accept-new" \
+            ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${{ secrets.DEPLOY_PATH }}/"
+
+      - name: Rebuild and restart container
+        run: |
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=accept-new \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "cd ${{ secrets.DEPLOY_PATH }} && docker compose up -d --build && sleep 4 && curl -fsS http://\${APP_BIND_HOST:-${{ secrets.DEPLOY_HOST }}}:8501/health"
