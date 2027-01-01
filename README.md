@@ -13,7 +13,7 @@
 * **100% 근거 기반 GraphRAG**: 하드코딩된 종목 관계 없이, **실측 90일 수익률 상관계수 · 공식 섹터 · 원문 기사 ID가 강제 바인딩된 뉴스/AI 추출**만으로 지식 그래프를 구축합니다.
 * **DB 최대 3개월(90일) 자동 보존**: 홈서버 디스크와 DB 용량을 깔끔하게 유지하기 위해 최근 90일치 시세·AI 리포트·뉴스 메타데이터(제목+URL)만 보관하고 초과분은 자동 삭제합니다. (백테스팅용 장기 데이터는 메모리에서만 계산)
 * **주말·공휴일 자동 대응**: 현지 거래소 시간과 실제 최신 거래일을 대조해 휴장일을 자동 감지하며, 새 거래일이 없는 휴장일에는 스케줄러의 Gemini AI 호출을 자동으로 건너뜁니다.
-* **시크릿 제로 노출 & 버전 기반 CI/CD**: 코드와 저장소에는 어떠한 키·비밀번호·서버 IP도 저장하지 않으며, GitHub Actions 시크릿 스캔을 통과한 버전 태그(`v*`)만 Tailscale OAuth(일회성)를 통해 배포합니다.
+* **시크릿 제로 노출 & CI 자동 검증**: 코드와 저장소에는 어떠한 키·비밀번호·민감 정보도 저장하지 않으며, GitHub Actions가 매 푸시마다 시크릿 유출 스캔과 Docker 빌드를 자동 검증합니다.
 
 ---
 
@@ -86,11 +86,11 @@
 * **Backend**: Python 3.12, FastAPI, Uvicorn, APScheduler, psycopg (PostgreSQL 16)
 * **Data & AI**: yfinance, feedparser (Google News RSS), pandas, numpy, Google GenAI SDK (`gemini-2.5-flash`)
 * **Frontend**: Vanilla HTML/CSS/JS, TradingView Lightweight Charts v4, Cytoscape.js v3, Pretendard (`tabular-nums`)
-* **Infra & CI/CD**: Docker Compose, Tailscale (Zero-Port Exposure), GitHub Actions
+* **Infra & CI**: Docker Compose, GitHub Actions
 
 ```text
 ai-stock-lab/
-├── .github/workflows/ci-cd.yml  # 시크릿 스캔 · 문법/빌드 검증(CI) · 버전 태그 배포(CD)
+├── .github/workflows/ci-cd.yml  # 시크릿 스캔 · 문법/빌드 검증 자동화
 ├── Dockerfile
 ├── docker-compose.yml           # PostgreSQL 16 + FastAPI (환경변수 기반)
 ├── .env.example                 # 환경변수 템플릿 (실제 .env는 .gitignore 제외)
@@ -127,25 +127,10 @@ ai-stock-lab/
 
 ---
 
-## 버전 관리 및 CI/CD 배포 흐름
+## 버전 관리 및 CI 검증
 
-코드와 저장소에는 어떠한 비밀키·API 키·개인 IP·계정 정보도 포함하지 않습니다.
+코드와 저장소에는 어떠한 비밀키·API 키·개인 정보도 포함하지 않습니다.
 
-1. **로컬 개발 및 검증**: 로컬(`http://localhost:8501`)에서 기능과 UI를 먼저 검증
-2. **CI (`main` 푸시 / PR)**: 민감 파일(`.env`, `*.key`, `*.pem`) 추적 여부 및 키 패턴 유출 자동 스캔 → Python 문법 체크 → Docker 빌드 테스트
-3. **CD (버전 태그 배포)**: 검증된 커밋에 버전 태그를 발행하면 CI 통과 후 Tailscale OAuth(일회성)와 GitHub Secrets로 서버 자동 배포
-   ```bash
-   git tag v0.1.0
-   git push origin v0.1.0
-   ```
-
-### 필요한 GitHub Repository Secrets
-
-| Secret 이름 | 설명 |
-| :--- | :--- |
-| `TS_OAUTH_CLIENT_ID` | Tailscale OAuth Client ID (`tag:ci` 권한) |
-| `TS_OAUTH_SECRET` | Tailscale OAuth Secret |
-| `DEPLOY_HOST` | 대상 서버 Tailscale IP |
-| `DEPLOY_USER` | 대상 서버 SSH 계정명 |
-| `DEPLOY_SSH_KEY` | 배포 전용 Ed25519 개인키 |
-| `DEPLOY_PATH` | 서버 배포 경로 |
+1. **로컬 개발 및 검증**: 로컬(`http://localhost:8501`)에서 기능과 UI를 먼저 검증합니다.
+2. **자동 CI (`main` 푸시 / PR)**: 민감 파일(`.env`, `*.key`, `*.pem`) 추적 여부 및 키 패턴 유출 자동 스캔 → Python 문법 체크 → Docker 이미지 빌드 검증을 수행합니다.
+3. **릴리즈 버전 관리**: 검증된 커밋에 시맨틱 버전 태그(`v0.1.0` 등)를 발행해 버전을 관리합니다.
