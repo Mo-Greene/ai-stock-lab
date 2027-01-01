@@ -29,4 +29,5 @@ services:
       DATABASE_URL: postgresql://stocklab:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@stock-db:5432/stocklab
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      DATA_RETENTION_DAYS: ${DATA_RETENTION_DAYS:-90}
       TZ: Asia/Seoul

@@ -1,13 +1,19 @@
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import feedparser
 import numpy as np
 import pandas as pd
 import yfinance as yf
 
-from config import DEFAULT_USD_KRW, detect_market_and_currency
+from config import (
+    DATA_RETENTION_DAYS,
+    DEFAULT_USD_KRW,
+    MARKET_INDICES,
+    detect_market_and_currency,
+)
 from db import upsert_price_history
 
 
@@ -70,6 +76,7 @@ def fetch_ohlcv(ticker: str, period: str = "1y", save_db: bool = True) -> pd.Dat
     df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
 
     if save_db and not df.empty:
+        cutoff = date.today() - timedelta(days=DATA_RETENTION_DAYS)
         rows = [
             (
                 ticker,
@@ -81,6 +88,7 @@ def fetch_ohlcv(ticker: str, period: str = "1y", save_db: bool = True) -> pd.Dat
                 int(r["Volume"]) if pd.notna(r["Volume"]) else 0,
             )
             for idx, r in df.iterrows()
+            if idx.date() >= cutoff
         ]
         try:
             upsert_price_history(ticker, rows)
@@ -88,6 +96,100 @@ def fetch_ohlcv(ticker: str, period: str = "1y", save_db: bool = True) -> pd.Dat
             pass
 
     return df
+
+
+PERIOD_SLICE_DAYS = {
+    "3mo": 92,
+    "6mo": 185,
+    "1y": 366,
+    "2y": 732,
+}
+
+PERIOD_WARMUP_FETCH = {
+    "3mo": "1y",
+    "6mo": "1y",
+    "1y": "2y",
+    "2y": "3y",
+}
+
+
+def fetch_ohlcv_with_indicators(ticker: str, period: str = "3mo", save_db: bool = True) -> pd.DataFrame:
+    """
+    Fetches enough warm-up history so SMA60 / RSI14 / Bollinger Bands are fully populated
+    from the very first visible candle, then slices to the requested display window.
+    Only the latest DATA_RETENTION_DAYS (90 days) are persisted to PostgreSQL.
+    """
+    fetch_period = PERIOD_WARMUP_FETCH.get(period, period)
+    raw = fetch_ohlcv(ticker, period=fetch_period, save_db=save_db)
+    if raw.empty:
+        return raw
+    full_ind = add_technical_indicators(raw)
+    slice_days = PERIOD_SLICE_DAYS.get(period)
+    if slice_days and not full_ind.empty:
+        cutoff = pd.Timestamp(full_ind.index[-1]) - pd.Timedelta(days=slice_days)
+        sliced = full_ind[full_ind.index >= cutoff]
+        if not sliced.empty:
+            return sliced
+    return full_ind
+
+
+def get_market_session_status(indices: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """
+    Determines KR and US market session status (개장 / 장마감 / 주말 휴장 / 공휴일 휴장)
+    using local exchange timezone + actual latest trading date from market indices.
+    """
+    idx_dates = {i["symbol"]: i.get("date") for i in indices}
+
+    def _eval(tz_name: str, open_hm: tuple[int, int], close_hm: tuple[int, int], latest_date_str: str | None):
+        now = datetime.now(ZoneInfo(tz_name))
+        wd = now.weekday()  # 0=Mon .. 6=Sun
+        hm = (now.hour, now.minute)
+        today_str = str(now.date())
+        short_date = latest_date_str[5:] if latest_date_str and len(latest_date_str) >= 10 else "-"
+
+        if wd >= 5:
+            return {"status": "주말 휴장", "tone": "off", "latest_date": short_date}
+        if open_hm <= hm <= close_hm:
+            if hm >= (open_hm[0] + 1, open_hm[1]) and latest_date_str and latest_date_str < today_str:
+                return {"status": "휴장일", "tone": "off", "latest_date": short_date}
+            return {"status": "개장 중", "tone": "on", "latest_date": short_date}
+        if hm > close_hm and latest_date_str and latest_date_str < today_str:
+            return {"status": "휴장일", "tone": "off", "latest_date": short_date}
+        return {"status": "장마감", "tone": "off", "latest_date": short_date}
+
+    return {
+        "KR": _eval("Asia/Seoul", (9, 0), (15, 30), idx_dates.get("^KS11")),
+        "US": _eval("America/New_York", (9, 30), (16, 0), idx_dates.get("^GSPC")),
+    }
+
+
+def fetch_market_indices() -> list[dict[str, Any]]:
+    results = []
+    for symbol, label, market, unit in MARKET_INDICES:
+        val, chg_pct, trade_date = None, None, None
+        try:
+            hist = yf.Ticker(symbol).history(period="5d")
+            if hist is not None and not hist.empty:
+                closes = hist["Close"].dropna()
+                if len(closes) >= 1:
+                    val = round(float(closes.iloc[-1]), 2)
+                    trade_date = str(closes.index[-1].date())
+                if len(closes) >= 2 and float(closes.iloc[-2]) > 0:
+                    chg_pct = round((float(closes.iloc[-1]) / float(closes.iloc[-2]) - 1) * 100, 2)
+        except Exception:
+            pass
+        results.append(
+            {
+                "symbol": symbol,
+                "name": label,
+                "market": market,
+                "unit": unit,
+                "value": val,
+                "change_pct": chg_pct,
+                "date": trade_date,
+            }
+        )
+    return results
 
 
 def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:

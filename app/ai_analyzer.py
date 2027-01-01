@@ -141,6 +141,7 @@ def analyze_stock_with_ai(
         model_name=model_name,
         price_at_analysis=price_now,
         raw_json=parsed,
+        trade_date=indicators.get("date"),
     )
 
     return {

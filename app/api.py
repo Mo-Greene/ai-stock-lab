@@ -14,30 +14,45 @@ from ai_analyzer import (
     get_active_gemini_config,
     test_gemini_connection,
 )
+from config import DATA_RETENTION_DAYS
 from data_fetcher import (
     add_technical_indicators,
     fetch_fundamentals,
+    fetch_market_indices,
     fetch_news,
     fetch_ohlcv,
+    fetch_ohlcv_with_indicators,
     fetch_usd_krw_rate,
+    get_market_session_status,
     normalize_ticker,
     summarize_latest_indicators,
 )
 from db import (
     add_watchlist_item,
     get_ai_reports,
-    get_portfolios,
-    get_positions,
-    get_snapshots,
-    get_trades,
+    get_db_stats,
+    get_latest_ai_report,
     get_watchlist,
     init_db,
+    purge_old_data,
     remove_watchlist_item,
-    reset_league,
     set_setting,
 )
 from scheduler import start_background_scheduler
-from simulator import run_backtest, run_league_round
+from graph_rag import (
+    get_edge_detail,
+    get_graph_payload,
+    get_node_detail,
+    query_graph_rag,
+    sync_knowledge_graph,
+)
+from simulator import (
+    classify_technical_signal,
+    evaluate_stock_scorecard,
+    load_cached_df,
+    run_backtest,
+    sync_market_data,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 scheduler_ref = None
@@ -73,7 +88,12 @@ def _df_to_chart_series(df: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
     candles, volumes, sma20, sma60, bb_up, bb_low, rsi = [], [], [], [], [], [], []
     for idx, row in df.iterrows():
         t = idx.strftime("%Y-%m-%d")
-        o, h, l, c = _clean_num(row["Open"]), _clean_num(row["High"]), _clean_num(row["Low"]), _clean_num(row["Close"])
+        o, h, l, c = (
+            _clean_num(row["Open"]),
+            _clean_num(row["High"]),
+            _clean_num(row["Low"]),
+            _clean_num(row["Close"]),
+        )
         if None in (o, h, l, c):
             continue
         candles.append({"time": t, "open": o, "high": h, "low": l, "close": c})
@@ -85,21 +105,16 @@ def _df_to_chart_series(df: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
                 "color": "rgba(240, 68, 82, 0.35)" if c >= o else "rgba(49, 130, 246, 0.35)",
             }
         )
-        v_s20 = _clean_num(row.get("SMA20"))
-        if v_s20 is not None:
-            sma20.append({"time": t, "value": v_s20})
-        v_s60 = _clean_num(row.get("SMA60"))
-        if v_s60 is not None:
-            sma60.append({"time": t, "value": v_s60})
-        v_bu = _clean_num(row.get("BB_UPPER"))
-        if v_bu is not None:
-            bb_up.append({"time": t, "value": v_bu})
-        v_bl = _clean_num(row.get("BB_LOWER"))
-        if v_bl is not None:
-            bb_low.append({"time": t, "value": v_bl})
-        v_rsi = _clean_num(row.get("RSI14"))
-        if v_rsi is not None:
-            rsi.append({"time": t, "value": v_rsi})
+        for col, target in [
+            ("SMA20", sma20),
+            ("SMA60", sma60),
+            ("BB_UPPER", bb_up),
+            ("BB_LOWER", bb_low),
+            ("RSI14", rsi),
+        ]:
+            val = _clean_num(row.get(col))
+            if val is not None:
+                target.append({"time": t, "value": val})
 
     return {
         "candles": candles,
@@ -133,6 +148,8 @@ def api_meta():
         "ai_configured": bool(api_key),
         "gemini_model": model,
         "fx_rate": round(fetch_usd_krw_rate(), 2),
+        "retention_days": DATA_RETENTION_DAYS,
+        "db_stats": get_db_stats(),
         "jobs": jobs,
     }
 
@@ -153,6 +170,7 @@ def api_add_watchlist(req: WatchlistAddRequest):
         tk, auto_name, market, currency = normalize_ticker(req.ticker)
         final_name = req.name.strip() or auto_name
         add_watchlist_item(tk, final_name, market, currency)
+        fetch_ohlcv(tk, period="6mo", save_db=True)
         return {"ticker": tk, "name": final_name, "market": market, "currency": currency}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -164,100 +182,100 @@ def api_delete_watchlist(ticker: str):
     return {"deleted": ticker}
 
 
-@app.get("/api/league")
-def api_get_league():
-    portfolios = get_portfolios()
-    snapshots = get_snapshots()
-    positions = get_positions()
-    trades = get_trades(limit=50)
+@app.get("/api/dashboard")
+def api_dashboard():
+    indices = fetch_market_indices()
+    watchlist = get_watchlist(active_only=True)
+    stocks = []
+    all_signals = []
 
-    # Latest snapshot per portfolio
-    latest_by_pf: dict[str, dict[str, Any]] = {}
-    series_by_pf: dict[str, list[dict[str, Any]]] = {}
-    for s in snapshots:
-        pid = s["portfolio_id"]
-        d_str = str(s["snap_date"])
-        latest_by_pf[pid] = {
-            "cash_krw": float(s["cash_krw"]),
-            "equity_krw": float(s["equity_krw"]),
-            "total_krw": float(s["total_krw"]),
-            "return_pct": round(float(s["return_pct"]), 2),
-            "snap_date": d_str,
-        }
-        series_by_pf.setdefault(pid, []).append(
-            {"time": d_str, "value": round(float(s["return_pct"]), 2)}
-        )
+    for item in watchlist:
+        ticker = item["ticker"]
+        df_ind = fetch_ohlcv_with_indicators(ticker, period="3mo", save_db=True)
+        if df_ind.empty:
+            df_ind = load_cached_df(ticker)
 
-    pos_count: dict[str, int] = {}
-    for p in positions:
-        pos_count[p["portfolio_id"]] = pos_count.get(p["portfolio_id"], 0) + 1
+        ind = summarize_latest_indicators(df_ind) if not df_ind.empty else {}
+        sig_label, sig_tone = classify_technical_signal(ind) if ind else ("데이터 없음", "hold")
+        latest_ai = get_latest_ai_report(ticker)
+        sc = evaluate_stock_scorecard(ticker, item["name"], ind) if ind else {"score": 0, "grade": "-", "grade_tone": "hold", "tips": [], "signals": []}
+        all_signals.extend(sc["signals"])
 
-    pf_cards = []
-    for pf in portfolios:
-        pid = pf["id"]
-        snap = latest_by_pf.get(pid)
-        pf_cards.append(
+        stocks.append(
             {
-                "id": pid,
-                "name": pf["name"],
-                "description": pf["description"],
-                "initial_cash_krw": float(pf["initial_cash_krw"]),
-                "cash_krw": float(pf["cash_krw"]),
-                "equity_krw": snap["equity_krw"] if snap else 0.0,
-                "total_krw": snap["total_krw"] if snap else float(pf["cash_krw"]),
-                "return_pct": snap["return_pct"] if snap else 0.0,
-                "position_count": pos_count.get(pid, 0),
-                "series": series_by_pf.get(pid, []),
+                "ticker": ticker,
+                "name": item["name"],
+                "market": item["market"],
+                "currency": item["currency"],
+                "date": ind.get("date"),
+                "close": ind.get("close"),
+                "ret_1d_pct": ind.get("ret_1d_pct"),
+                "ret_5d_pct": ind.get("ret_5d_pct"),
+                "ret_20d_pct": ind.get("ret_20d_pct"),
+                "rsi14": ind.get("rsi14"),
+                "vol_ratio": ind.get("vol_ratio"),
+                "signal_label": sig_label,
+                "signal_tone": sig_tone,
+                "score": sc["score"],
+                "grade": sc["grade"],
+                "grade_tone": sc["grade_tone"],
+                "tip": sc["tips"][0] if sc["tips"] else "",
+                "ai_action": latest_ai["action"] if latest_ai else None,
+                "ai_confidence": int(latest_ai["confidence"]) if latest_ai else None,
+                "ai_summary": latest_ai["summary"] if latest_ai else None,
+                "ai_analyzed_at": str(latest_ai["analyzed_at"])[:16] if latest_ai else None,
             }
         )
 
-    pf_cards.sort(key=lambda x: x["return_pct"], reverse=True)
-    pf_name_map = {p["id"]: p["name"] for p in portfolios}
+    # Fallback: if no extreme signals triggered today, highlight top & lowest condition stocks
+    if not all_signals and stocks:
+        sorted_s = sorted(stocks, key=lambda x: x.get("score") or 0, reverse=True)
+        top_s = sorted_s[0]
+        all_signals.append({
+            "ticker": top_s["ticker"], "name": top_s["name"], "badge": f"컨디션 1위 ({top_s['score']}점)",
+            "tone": top_s["grade_tone"], "metric": f"RSI {top_s['rsi14'] or '-'} · 20D {top_s['ret_20d_pct'] or 0:+.1f}%",
+            "tip": top_s["tip"],
+        })
+        if len(sorted_s) > 1:
+            low_s = sorted_s[-1]
+            all_signals.append({
+                "ticker": low_s["ticker"], "name": low_s["name"], "badge": f"주의 점검 ({low_s['score']}점)",
+                "tone": "sell", "metric": f"RSI {low_s['rsi14'] or '-'} · 20D {low_s['ret_20d_pct'] or 0:+.1f}%",
+                "tip": low_s["tip"],
+            })
 
-    clean_positions = [
+    recent_reports = get_ai_reports(limit=15)
+    wl_names = {w["ticker"]: w["name"] for w in watchlist}
+    clean_reports = [
         {
-            "portfolio_id": p["portfolio_id"],
-            "portfolio_name": pf_name_map.get(p["portfolio_id"], p["portfolio_id"]),
-            "ticker": p["ticker"],
-            "stock_name": p["stock_name"],
-            "quantity": round(float(p["quantity"]), 4),
-            "avg_price": round(float(p["avg_price"]), 2),
-            "currency": p["currency"],
+            "id": r["id"],
+            "ticker": r["ticker"],
+            "stock_name": wl_names.get(r["ticker"], r["ticker"]),
+            "analyzed_at": str(r["analyzed_at"])[:16],
+            "action": r["action"],
+            "confidence": int(r["confidence"]),
+            "score": int(r["score"]),
+            "summary": r["summary"],
         }
-        for p in positions
-    ]
-
-    clean_trades = [
-        {
-            "id": t["id"],
-            "executed_at": str(t["executed_at"])[:16],
-            "portfolio_id": t["portfolio_id"],
-            "portfolio_name": t["portfolio_name"],
-            "ticker": t["ticker"],
-            "stock_name": t["stock_name"],
-            "side": t["side"],
-            "quantity": round(float(t["quantity"]), 4),
-            "price": round(float(t["price"]), 2),
-            "currency": t["currency"],
-            "amount_krw": round(float(t["amount_krw"]), 0),
-            "reason": t["reason"] or "",
-        }
-        for t in trades
+        for r in recent_reports
     ]
 
     return {
-        "portfolios": pf_cards,
-        "positions": clean_positions,
-        "trades": clean_trades,
+        "indices": indices,
+        "market_status": get_market_session_status(indices),
+        "signals": all_signals[:4],
+        "stocks": stocks,
+        "recent_reports": clean_reports,
+        "db_stats": get_db_stats(),
     }
 
 
-class LeagueRunRequest(BaseModel):
+class SyncRequest(BaseModel):
     run_ai: bool = False
 
 
-@app.post("/api/league/run")
-def api_run_league(req: LeagueRunRequest):
+@app.post("/api/sync")
+def api_sync(req: SyncRequest):
     if req.run_ai:
         api_key, _ = get_active_gemini_config()
         if not api_key:
@@ -266,34 +284,39 @@ def api_run_league(req: LeagueRunRequest):
                 detail="Gemini API 키가 설정되지 않았습니다. 설정 탭에서 API 키를 입력해 주세요.",
             )
     try:
-        return run_league_round(run_ai=req.run_ai)
+        return sync_market_data(run_ai=req.run_ai)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/league/reset")
-def api_reset_league():
-    reset_league()
-    return {"status": "reset"}
+@app.post("/api/db/purge")
+def api_db_purge():
+    res = purge_old_data(DATA_RETENTION_DAYS)
+    return {"purged": res, "db_stats": get_db_stats()}
 
 
 @app.get("/api/stock/{ticker}")
-def api_stock_detail(ticker: str, period: str = Query("1y")):
+def api_stock_detail(ticker: str, period: str = Query("3mo")):
     try:
         resolved, auto_name, market, currency = normalize_ticker(ticker)
     except Exception as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    # Prefer watchlist Korean name if present
     wl = {w["ticker"]: w for w in get_watchlist(active_only=False)}
     display_name = wl[resolved]["name"] if resolved in wl else auto_name
 
-    df = fetch_ohlcv(resolved, period=period, save_db=True)
-    if df.empty:
+    # Keep only latest 90 days in DB; warm up indicators so SMA60/RSI14 render from day 1
+    save_flag = resolved in wl
+    df_ind = fetch_ohlcv_with_indicators(resolved, period=period, save_db=save_flag)
+    if df_ind.empty:
         raise HTTPException(status_code=404, detail=f"시세 데이터가 없습니다: {resolved}")
-    df_ind = add_technical_indicators(df)
     indicators = summarize_latest_indicators(df_ind)
     fundamentals = fetch_fundamentals(resolved)
+    high_52w = fundamentals.get("high_52w")
+    if high_52w and indicators.get("close"):
+        fundamentals["from_52w_high_pct"] = round((float(indicators["close"]) / float(high_52w) - 1) * 100, 2)
+    else:
+        fundamentals["from_52w_high_pct"] = None
     news = fetch_news(resolved, display_name, limit=8)
     reports = get_ai_reports(ticker=resolved, limit=15)
 
@@ -319,6 +342,8 @@ def api_stock_detail(ticker: str, period: str = Query("1y")):
             }
         )
 
+    scorecard = evaluate_stock_scorecard(resolved, display_name, indicators, fundamentals)
+
     return {
         "ticker": resolved,
         "name": display_name,
@@ -326,6 +351,7 @@ def api_stock_detail(ticker: str, period: str = Query("1y")):
         "currency": currency,
         "indicators": indicators,
         "fundamentals": {k: _clean_num(v) if isinstance(v, (int, float)) else v for k, v in fundamentals.items()},
+        "scorecard": scorecard,
         "chart": _df_to_chart_series(df_ind),
         "news": news,
         "reports": clean_reports,
@@ -344,6 +370,7 @@ def api_analyze_stock(req: AnalyzeRequest):
         wl = {w["ticker"]: w for w in get_watchlist(active_only=False)}
         name = req.name.strip() or (wl[resolved]["name"] if resolved in wl else auto_name)
         res = analyze_stock_with_ai(resolved, name)
+        purge_old_data(DATA_RETENTION_DAYS)
         return res
     except RuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -353,7 +380,7 @@ def api_analyze_stock(req: AnalyzeRequest):
 
 class BacktestRequest(BaseModel):
     ticker: str
-    period: str = "2y"
+    period: str = "1y"
     initial_capital: float = 10_000_000
     strategy: str = "SMA_CROSS"
     stop_loss_pct: float = 0.0
@@ -367,7 +394,8 @@ def api_backtest(req: BacktestRequest):
         resolved, auto_name, market, currency = normalize_ticker(req.ticker)
         wl = {w["ticker"]: w for w in get_watchlist(active_only=False)}
         name = wl[resolved]["name"] if resolved in wl else auto_name
-        raw_df = fetch_ohlcv(resolved, period=req.period, save_db=True)
+        # Do NOT write long historical backtest data into DB (respect 90-day DB cap)
+        raw_df = fetch_ohlcv(resolved, period=req.period, save_db=False)
         res = run_backtest(
             raw_df,
             strategy=req.strategy,
@@ -416,14 +444,42 @@ def api_backtest(req: BacktestRequest):
                 }
             )
 
+    bt_chart = _df_to_chart_series(res["data"])
+    # Include active strategy overlay lines when applicable
+    bt_overlays = {}
+    if req.strategy == "SMA_CROSS" and "STRAT_FAST" in res["data"].columns:
+        bt_overlays["fast"] = [
+            {"time": idx.strftime("%Y-%m-%d"), "value": _clean_num(row["STRAT_FAST"])}
+            for idx, row in res["data"].iterrows()
+            if _clean_num(row["STRAT_FAST"]) is not None
+        ]
+        bt_overlays["slow"] = [
+            {"time": idx.strftime("%Y-%m-%d"), "value": _clean_num(row["STRAT_SLOW"])}
+            for idx, row in res["data"].iterrows()
+            if _clean_num(row["STRAT_SLOW"]) is not None
+        ]
+    elif req.strategy == "BB_REVERSION" and "STRAT_BB_UP" in res["data"].columns:
+        bt_overlays["bb_up"] = [
+            {"time": idx.strftime("%Y-%m-%d"), "value": _clean_num(row["STRAT_BB_UP"])}
+            for idx, row in res["data"].iterrows()
+            if _clean_num(row["STRAT_BB_UP"]) is not None
+        ]
+        bt_overlays["bb_low"] = [
+            {"time": idx.strftime("%Y-%m-%d"), "value": _clean_num(row["STRAT_BB_LOW"])}
+            for idx, row in res["data"].iterrows()
+            if _clean_num(row["STRAT_BB_LOW"]) is not None
+        ]
+
     return {
         "ticker": resolved,
         "name": name,
         "market": market,
         "currency": currency,
+        "strategy": req.strategy,
         "metrics": res["metrics"],
         "equity_curve": {"strategy": strategy_curve, "benchmark": bh_curve},
-        "chart": _df_to_chart_series(res["data"]),
+        "chart": bt_chart,
+        "overlays": bt_overlays,
         "markers": markers,
         "trades": trades_list,
     }
@@ -450,3 +506,63 @@ def api_test_ai_settings(req: SettingsSaveRequest):
     model = req.gemini_model.strip() or current_model
     ok, msg = test_gemini_connection(key, model)
     return {"ok": ok, "message": msg}
+
+
+# ─── GraphRAG Endpoints ───────────────────────────────────────────────────────
+@app.get("/api/graph")
+def api_get_graph(ticker: str | None = Query(None)):
+    try:
+        return get_graph_payload(focus_ticker=ticker or None)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/graph/node")
+def api_get_graph_node(node_id: str = Query(...)):
+    detail = get_node_detail(node_id)
+    if not detail["node"]:
+        raise HTTPException(status_code=404, detail="노드를 찾을 수 없습니다.")
+    return detail
+
+
+@app.get("/api/graph/edge")
+def api_get_graph_edge(source_id: str = Query(...), target_id: str = Query(...)):
+    detail = get_edge_detail(source_id, target_id)
+    if not detail["source"]:
+        raise HTTPException(status_code=404, detail="연결 관계를 찾을 수 없습니다.")
+    return detail
+
+
+class GraphSyncRequest(BaseModel):
+    use_ai: bool = False
+
+
+@app.post("/api/graph/sync")
+def api_sync_graph(req: GraphSyncRequest):
+    if req.use_ai:
+        api_key, _ = get_active_gemini_config()
+        if not api_key:
+            raise HTTPException(
+                status_code=400,
+                detail="Gemini API 키가 설정되지 않았습니다. 설정 탭에서 API 키를 입력해 주세요.",
+            )
+    try:
+        return sync_knowledge_graph(use_ai=req.use_ai)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class GraphAskRequest(BaseModel):
+    question: str
+    focus_ticker: str | None = None
+
+
+@app.post("/api/graph/ask")
+def api_ask_graph(req: GraphAskRequest):
+    q = req.question.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="질문을 입력해 주세요.")
+    try:
+        return query_graph_rag(q, focus_ticker=req.focus_ticker or None)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
