@@ -23,7 +23,7 @@ jobs:
 
       - name: Verify no sensitive files are tracked in git
         run: |
-          if git ls-files | grep -E '(^\.env$|\.env\.|(\.pem|\.key)$|id_ed25519|id_rsa)'; then
+          if git ls-files | grep -v '^\.env\.example$' | grep -E '(^\.env$|\.env\.|(\.pem|\.key)$|id_ed25519|id_rsa)'; then
             echo "ERROR: Sensitive file is tracked in git!"
             exit 1
           fi
